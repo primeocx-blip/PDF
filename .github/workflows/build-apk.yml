@@ -1,0 +1,133 @@
+name: Build LuminaPDF APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Java JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Install Capacitor dependencies
+        run: npm install
+
+      - name: Create Android project
+        run: npx cap add android
+
+      - name: Apply Custom App Icon
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq imagemagick librsvg2-bin
+          RES="android/app/src/main/res"
+          mkdir -p $RES/values $RES/mipmap-anydpi-v26
+
+          if [ -f "native/icon.png" ]; then
+            RAW_HEX=$(convert native/icon.png -alpha off -format "%[hex:u.p{1,1}]" info: 2>/dev/null | head -c 6 || true)
+            if [[ "$RAW_HEX" =~ ^[0-9A-Fa-f]{6}$ ]]; then
+              BG_COLOR="#$RAW_HEX"
+            else
+              BG_COLOR="#0f172a"
+            fi
+          else
+            BG_COLOR="#11224d"
+            cat << 'EOF' > /tmp/icon_default.svg
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+              <rect width="512" height="512" fill="#11224d"/>
+              <rect x="136" y="96" width="240" height="320" rx="28" fill="#ffffff"/>
+              <rect x="172" y="216" width="168" height="28" rx="8" fill="#facc15"/>
+              <rect x="172" y="272" width="168" height="16" rx="8" fill="#cbd5e1"/>
+            </svg>
+            EOF
+            rsvg-convert -w 512 -h 512 /tmp/icon_default.svg -o native/icon.png
+          fi
+
+          cat << EOF > $RES/values/lumina_icon_colors.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <color name="lumina_icon_bg">$BG_COLOR</color>
+          </resources>
+          EOF
+
+          cat << 'EOF' > $RES/mipmap-anydpi-v26/ic_launcher.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/lumina_icon_bg"/>
+              <foreground android:drawable="@mipmap/ic_launcher_foreground"/>
+          </adaptive-icon>
+          EOF
+          cp $RES/mipmap-anydpi-v26/ic_launcher.xml $RES/mipmap-anydpi-v26/ic_launcher_round.xml
+
+          for pair in "mdpi:48:108" "hdpi:72:162" "xhdpi:96:216" "xxhdpi:144:324" "xxxhdpi:192:432"; do
+            IFS=":" read -r dpi sz fgsz <<< "$pair"
+            mkdir -p "$RES/mipmap-$dpi"
+            convert native/icon.png -resize "${sz}x${sz}^" -gravity center -extent "${sz}x${sz}" "$RES/mipmap-$dpi/ic_launcher.png"
+            cp "$RES/mipmap-$dpi/ic_launcher.png" "$RES/mipmap-$dpi/ic_launcher_round.png"
+            inner=$(( fgsz * 72 / 100 ))
+            convert native/icon.png -resize "${inner}x${inner}^" -gravity center -extent "${inner}x${inner}" \
+              -background none -gravity center -extent "${fgsz}x${fgsz}" "$RES/mipmap-$dpi/ic_launcher_foreground.png"
+          done
+
+      - name: Apply Native MainActivity and Share Intent Filters
+        run: |
+          cp native/MainActivity.java android/app/src/main/java/com/luminapdf/reader/MainActivity.java
+          node -e '
+            const fs = require("fs");
+            const p = "android/app/src/main/AndroidManifest.xml";
+            let xml = fs.readFileSync(p, "utf8");
+            xml = xml.replace("<application ", "<application android:largeHeap=\"true\" ");
+            const filters = `
+              <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/pdf" />
+                <data android:mimeType="application/octet-stream" />
+                <data android:mimeType="*/*" />
+              </intent-filter>
+              <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/pdf" />
+                <data android:mimeType="application/octet-stream" />
+                <data android:mimeType="*/*" />
+              </intent-filter>
+              <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="content" />
+                <data android:scheme="file" />
+                <data android:mimeType="application/pdf" />
+              </intent-filter>`;
+            xml = xml.replace("</activity>", filters + "\n        </activity>");
+            fs.writeFileSync(p, xml);
+          '
+
+      - name: Sync Capacitor Android
+        run: npx cap sync android
+
+      - name: Build Debug APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LuminaPDF-APK
+          path: android/app/build/outputs/apk/debug/app-debug.apk
